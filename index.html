@@ -1037,3 +1037,554 @@
   // Large Stadium Dimensions
   const WORLD = { w: 2200, h: 920, floorY: 820, goalW: 110, goalH: 250 };
   const AI_SKIN = { primary
+: '#ff6a00', secondary: '#ffffff', pattern: 'stripe' };
+let matchMode = 'casual'; // 'casual' | 'ranked'
+let matchRunning = false;
+let timeRemaining = 60;
+let blueScore = 0;
+let orangeScore = 0;
+let goalPauseTimer = 0;
+let lastFrameTime = 0;
+let camX = WORLD.w / 2;
+const keys = {};
+const touchState = { x: 0, y: 0, jump: false, boost: false };
+window.addEventListener('keydown', e => {
+keys[e.code] = true;
+if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code) && matchRunning) {
+e.preventDefault();
+}
+if ((e.code === 'KeyW' || e.code === 'ArrowUp' || e.code === 'Space') && matchRunning && !e.repeat) {
+triggerPlayerJump();
+}
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+// Mobile Virtual Joystick
+const joyZone = document.getElementById('joyZone');
+const joyKnob = document.getElementById('joyKnob');
+let joyPointerId = null;
+function updateJoy(clientX, clientY) {
+const rect = joyZone.getBoundingClientRect();
+const cx = rect.left + rect.width / 2;
+const cy = rect.top + rect.height / 2;
+const maxR = 40;
+let dx = clientX - cx;
+let dy = clientY - cy;
+const dist = Math.hypot(dx, dy);
+if (dist > maxR) { dx = (dx / dist) * maxR; dy = (dy / dist) * maxR; }
+joyKnob.style.transform = translate(${dx}px, ${dy}px);
+touchState.x = dx / maxR;
+touchState.y = dy / maxR;
+}
+joyZone.addEventListener('pointerdown', e => {
+joyPointerId = e.pointerId;
+joyZone.setPointerCapture(e.pointerId);
+updateJoy(e.clientX, e.clientY);
+});
+joyZone.addEventListener('pointermove', e => {
+if (e.pointerId === joyPointerId) updateJoy(e.clientX, e.clientY);
+});
+function resetJoy(e) {
+if (e.pointerId === joyPointerId) {
+joyPointerId = null;
+joyKnob.style.transform = 'translate(0px, 0px)';
+touchState.x = 0; touchState.y = 0;
+}
+}
+joyZone.addEventListener('pointerup', resetJoy);
+joyZone.addEventListener('pointercancel', resetJoy);
+document.getElementById('touchJump').addEventListener('pointerdown', e => {
+e.preventDefault();
+if (matchRunning) triggerPlayerJump();
+});
+const boostBtn = document.getElementById('touchBoost');
+boostBtn.addEventListener('pointerdown', e => { e.preventDefault(); touchState.boost = true; });
+boostBtn.addEventListener('pointerup', () => { touchState.boost = false; });
+boostBtn.addEventListener('pointercancel', () => { touchState.boost = false; });
+// Entities
+let player = {};
+let ai = {};
+let ball = {};
+let boostPads = [];
+let particles = []; // Fixed cap ring-style array to prevent lag
+function spawnParticle(x, y, vx, vy, color, size, life) {
+if (particles.length >= 140) particles.shift();
+particles.push({ x, y, vx, vy, color, size, life, maxLife: life });
+}
+function resetPositions() {
+player = {
+x: 520, y: WORLD.floorY - 26, vx: 0, vy: 0,
+w: 84, h: 38, facing: 1, onGround: true, jumpsLeft: 2,
+boost: 100, boosting: false, wheelSpin: 0
+};
+ai = {
+x: WORLD.w - 520, y: WORLD.floorY - 26, vx: 0, vy: 0,
+w: 84, h: 38, facing: -1, onGround: true, jumpsLeft: 2,
+boost: 100, boosting: false, wheelSpin: 0
+};
+ball = {
+x: WORLD.w / 2, y: WORLD.floorY - 120, vx: 0, vy: 0,
+r: 36, spin: 0
+};
+particles = [];
+}
+function initBoostPads() {
+boostPads = [
+{ x: 320, y: WORLD.floorY - 10, active: true, timer: 0, big: true },
+{ x: 760, y: WORLD.floorY - 10, active: true, timer: 0, big: false },
+{ x: WORLD.w / 2, y: WORLD.floorY - 10, active: true, timer: 0, big: true },
+{ x: WORLD.w - 760, y: WORLD.floorY - 10, active: true, timer: 0, big: false },
+{ x: WORLD.w - 320, y: WORLD.floorY - 10, active: true, timer: 0, big: true }
+];
+}
+function triggerPlayerJump() {
+if (goalPauseTimer > 0) return;
+if (player.jumpsLeft > 0) {
+const isDouble = !player.onGround;
+player.vy = isDouble ? -540 : -590;
+if (isDouble) {
+const dir = getMoveInputX();
+if (Math.abs(dir) > 0.2) player.vx += Math.sign(dir) * 260;
+}
+player.onGround = false;
+player.jumpsLeft--;
+sfx.playJump(isDouble);
+}
+}
+function getMoveInputX() {
+let mx = touchState.x;
+if (keys['KeyA'] || keys['ArrowLeft']) mx -= 1;
+if (keys['KeyD'] || keys['ArrowRight']) mx += 1;
+return Math.max(-1, Math.min(1, mx));
+}
+function startMatch(mode) {
+sfx.playClick();
+matchMode = mode;
+modeModal.classList.remove('active');
+document.getElementById('postGameBanner').classList.remove('active');
+document.getElementById('goalBanner').classList.remove('active');
+blueScore = 0;
+orangeScore = 0;
+timeRemaining = 60;
+goalPauseTimer = 0;
+initBoostPads();
+resetPositions();
+updateMatchHud();
+showScreen('game');
+resizeCanvas();
+matchRunning = true;
+lastFrameTime = performance.now();
+sfx.startLoops();
+requestAnimationFrame(gameLoop);
+}
+document.getElementById('startCasualBtn').onclick = () => startMatch('casual');
+document.getElementById('startRankedBtn').onclick = () => startMatch('ranked');
+document.getElementById('playAgainBtn').onclick = () => startMatch(matchMode);
+document.getElementById('pgMenuBtn').onclick = () => { sfx.playClick(); matchRunning = false; showScreen('menu'); };
+document.getElementById('quitMatchBtn').onclick = () => { sfx.playClick(); matchRunning = false; showScreen('menu'); };
+function resizeCanvas() {
+canvas.width = window.innerWidth;
+canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resizeCanvas);
+function updateMatchHud() {
+document.getElementById('blueScoreHud').textContent = blueScore;
+document.getElementById('orangeScoreHud').textContent = orangeScore;
+const secs = Math.max(0, Math.ceil(timeRemaining));
+const m = Math.floor(secs / 60);
+const s = secs % 60;
+document.getElementById('timerHud').textContent = ${m}:${s < 10 ? '0' : ''}${s};
+}
+function handleGoalScored(scorer) {
+goalPauseTimer = 2.4;
+sfx.playGoalCelebration();
+const banner = document.getElementById('goalBanner');
+const bText = document.getElementById('goalBannerText');
+if (scorer === 'blue') {
+blueScore++;
+profile.goals++;
+saveCurrentProfile();
+bText.textContent = 'BLUE SCORED!';
+bText.style.color = '#38dcff';
+bText.style.textShadow = '0 0 35px #00a2ff';
+} else {
+orangeScore++;
+bText.textContent = 'ORANGE SCORED!';
+bText.style.color = '#ff944d';
+bText.style.textShadow = '0 0 35px #ff6a00';
+}
+updateMatchHud();
+banner.classList.add('active');
+// Goal explosion knockback & burst particles
+const blastX = scorer === 'blue' ? WORLD.w - WORLD.goalW : WORLD.goalW;
+const blastY = WORLD.floorY - WORLD.goalH * 0.45;
+[player, ai].forEach(c => {
+const dx = c.x - blastX;
+const dy = c.y - blastY - 60;
+const d = Math.max(80, Math.hypot(dx, dy));
+c.vx = (dx / d) * 780;
+c.vy = -420;
+c.onGround = false;
+});
+for (let i = 0; i < 45; i++) {
+const ang = Math.random() * Math.PI * 2;
+const spd = 140 + Math.random() * 520;
+spawnParticle(
+blastX, blastY,
+Math.cos(ang) * spd, Math.sin(ang) * spd,
+scorer === 'blue' ? '#00e5ff' : '#ff7b00',
+6 + Math.random() * 8, 0.9
+);
+}
+}
+function finishMatch() {
+matchRunning = false;
+sfx.stopLoops();
+const won = blueScore > orangeScore;
+const tied = blueScore === orangeScore;
+const earnedCoins = won ? 50 : 25;
+profile.coins += earnedCoins;
+if (won) profile.wins++;
+else if (!tied) profile.losses++;
+let mmrDelta = 0;
+if (matchMode === 'ranked') {
+mmrDelta = won ? 25 : tied ? 5 : -18;
+profile.mmr = Math.max(0, profile.mmr + mmrDelta);
+}
+saveCurrentProfile();
+const pgTitle = document.getElementById('pgTitle');
+pgTitle.textContent = won ? 'VICTORY!' : tied ? 'DRAW MATCH' : 'DEFEAT';
+pgTitle.style.color = won ? '#00e5ff' : tied ? '#ffd166' : '#ff7b47';
+document.getElementById('pgSub').textContent = Final Score: Blue ${blueScore} - ${orangeScore} Orange;
+document.getElementById('pgCoins').textContent = +${earnedCoins} Coins Earned (Total: ${profile.coins} 🪙);
+const rInfo = getRankInfo(profile.mmr);
+if (matchMode === 'ranked') {
+const sign = mmrDelta >= 0 ? '+' : '';
+document.getElementById('pgRank').textContent = ${rInfo.icon} ${rInfo.name} (${profile.mmr} MMR • ${sign}${mmrDelta});
+} else {
+document.getElementById('pgRank').textContent = Casual Match • Current Rank: ${rInfo.icon} ${rInfo.name};
+}
+document.getElementById('postGameBanner').classList.add('active');
+}
+function updatePhysics(dt) {
+const GRAVITY = 1280;
+const playerTrail = TRAILS.find(t => t.id === profile.equippedTrail) || TRAILS [0];
+// Timer & Goal Reset
+if (goalPauseTimer > 0) {
+goalPauseTimer -= dt;
+if (goalPauseTimer <= 0) {
+document.getElementById('goalBanner').classList.remove('active');
+resetPositions();
+}
+} else {
+timeRemaining -= dt;
+if (timeRemaining <= 0) {
+timeRemaining = 0;
+updateMatchHud();
+finishMatch();
+return;
+}
+updateMatchHud();
+}
+// Boost pads respawn & pickup
+boostPads.forEach(pad => {
+if (!pad.active) {
+pad.timer -= dt;
+if (pad.timer <= 0) pad.active = true;
+} else {
+[player, ai].forEach(car => {
+if (Math.abs(car.x - pad.x) < 42 && Math.abs(car.y - pad.y) < 42 && car.boost < 100) {
+pad.active = false;
+pad.timer = pad.big ? 8 : 4;
+car.boost = Math.min(100, car.boost + (pad.big ? 100 : 35));
+if (car === player) sfx.playPadPickup();
+}
+});
+}
+});
+// Player Movement
+const mx = goalPauseTimer > 0 ? 0 : getMoveInputX();
+const wantBoost = goalPauseTimer <= 0 && (keys['ShiftLeft'] || keys['ShiftRight'] || keys['KeyK'] || keys['KeyB'] || touchState.boost);
+if (Math.abs(mx) > 0.08) player.facing = mx > 0 ? 1 : -1;
+const accel = player.onGround ? 1850 : 1100;
+player.vx += mx * accel * dt;
+if (wantBoost && player.boost > 0) {
+player.boosting = true;
+player.boost = Math.max(0, player.boost - 34 * dt);
+player.vx += player.facing * 1350 * dt;
+if (!player.onGround && (keys['KeyW'] || keys['ArrowUp'] || touchState.y < -0.35)) {
+player.vy -= 920 * dt;
+}
+const c = playerTrail.colors[Math.floor(Math.random() * playerTrail.colors.length)];
+spawnParticle(
+player.x - player.facing * 42,
+player.y + (Math.random() - 0.5) * 10,
+-player.facing * (180 + Math.random() * 140),
+(Math.random() - 0.5) * 70,
+c, 7, 0.32
+);
+} else {
+player.boosting = false;
+player.boost = Math.min(100, player.boost + 14 * dt);
+}
+// Balanced Fair AI Logic
+if (goalPauseTimer <= 0) {
+const targetX = ball.x > WORLD.w * 0.25 ? ball.x + 28 : WORLD.w * 0.68;
+const diffX = targetX - ai.x;
+if (Math.abs(diffX) > 18) {
+const dir = Math.sign(diffX);
+ai.facing = dir;
+ai.vx += dir * 1580 * dt;
+}
+// Fair jump when ball is overhead and close
+if (ai.onGround && Math.abs(ball.x - ai.x) < 115 && ball.y < ai.y - 55 && ball.y > ai.y - 210) {
+ai.vy = -550;
+ai.onGround = false;
+ai.jumpsLeft = 1;
+}
+// Controlled boost when chasing
+if (Math.abs(diffX) > 260 && ai.boost > 25 && ai.facing === Math.sign(diffX)) {
+ai.boosting = true;
+ai.boost -= 30 * dt;
+ai.vx += ai.facing * 950 * dt;
+} else {
+ai.boosting = false;
+ai.boost = Math.min(100, ai.boost + 15 * dt);
+}
+}
+// Integrate Cars
+[player, ai].forEach(car => {
+car.vy += GRAVITY * dt;
+const maxSpd = car.boosting ? 790 : 540;
+car.vx = Math.max(-maxSpd, Math.min(maxSpd, car.vx));
+car.x += car.vx * dt;
+car.y += car.vy * dt;
+if (car.onGround) car.vx *= Math.pow(0.06, dt);
+else car.vx *= Math.pow(0.45, dt);
+car.wheelSpin += (car.vx * dt) / 16;
+// Floor & Walls
+const halfW = car.w * 0.5;
+const halfH = car.h * 0.5;
+if (car.y + halfH >= WORLD.floorY) {
+car.y = WORLD.floorY - halfH;
+car.vy = 0;
+car.onGround = true;
+car.jumpsLeft = 2;
+}
+if (car.y - halfH < 40) { car.y = 40 + halfH; car.vy = Math.max(0, car.vy); }
+if (car.x - halfW < WORLD.goalW) { car.x = WORLD.goalW + halfW; car.vx = 0; }
+if (car.x + halfW > WORLD.w - WORLD.goalW) { car.x = WORLD.w - WORLD.goalW - halfW; car.vx = 0; }
+});
+// Update Engine Loop Audio
+sfx.updateLoops(Math.min(1, Math.abs(player.vx) / 650), player.boosting);
+// Ball Physics (Realistic, capped speed so it never flies at 90mph)
+if (goalPauseTimer <= 0) {
+ball.vy += GRAVITY * 0.72 * dt;
+ball.vx *= Math.pow(0.76, dt);
+ball.vy *= Math.pow(0.86, dt);
+const MAX_BALL_SPEED = 860;
+const bSpd = Math.hypot(ball.vx, ball.vy);
+if (bSpd > MAX_BALL_SPEED) {
+ball.vx = (ball.vx / bSpd) * MAX_BALL_SPEED;
+ball.vy = (ball.vy / bSpd) * MAX_BALL_SPEED;
+}
+ball.x += ball.vx * dt;
+ball.y += ball.vy * dt;
+ball.spin += (ball.vx * dt) / ball.r;
+// Floor & Ceiling Bounce
+if (ball.y + ball.r >= WORLD.floorY) {
+ball.y = WORLD.floorY - ball.r;
+if (Math.abs(ball.vy) > 65) sfx.playBallHit(Math.min(0.45, Math.abs(ball.vy) / 900));
+ball.vy = -ball.vy * 0.72;
+ball.vx *= 0.94;
+}
+if (ball.y - ball.r < 40) {
+ball.y = 40 + ball.r;
+ball.vy = Math.abs(ball.vy) * 0.7;
+}
+// Goal Line Detection (Clean contact scoring!)
+const goalTopY = WORLD.floorY - WORLD.goalH;
+// Left Goal (Orange scores)
+if (ball.x - ball.r <= WORLD.goalW && ball.y >= goalTopY) {
+handleGoalScored('orange');
+return;
+}
+// Right Goal (Blue scores)
+if (ball.x + ball.r >= WORLD.w - WORLD.goalW && ball.y >= goalTopY) {
+handleGoalScored('blue');
+return;
+}
+// Arena Side Walls above the goals
+if (ball.x - ball.r < WORLD.goalW && ball.y < goalTopY) {
+ball.x = WORLD.goalW + ball.r;
+ball.vx = Math.abs(ball.vx) * 0.76;
+sfx.playBallHit(0.35);
+}
+if (ball.x + ball.r > WORLD.w - WORLD.goalW && ball.y < goalTopY) {
+ball.x = WORLD.w - WORLD.goalW - ball.r;
+ball.vx = -Math.abs(ball.vx) * 0.76;
+sfx.playBallHit(0.35);
+}
+// Car-to-Ball Collisions
+[player, ai].forEach(car => {
+const closestX = Math.max(car.x - car.w * 0.5, Math.min(ball.x, car.x + car.w * 0.5));
+const closestY = Math.max(car.y - car.h * 0.5, Math.min(ball.y, car.y + car.h * 0.5));
+const dx = ball.x - closestX;
+const dy = ball.y - closestY;
+const dist = Math.hypot(dx, dy);
+if (dist < ball.r) {
+const nx = dist > 0.001 ? dx / dist : car.facing;
+const ny = dist > 0.001 ? dy / dist : -0.4;
+const overlap = ball.r - dist + 1;
+ball.x += nx * overlap;
+ball.y += ny * overlap;
+const relVx = car.vx - ball.vx;
+const relVy = car.vy - ball.vy;
+const impact = Math.max(240, Math.hypot(relVx, relVy) * 1.15);
+ball.vx = nx * impact + car.vx * 0.45;
+ball.vy = Math.min(-150, ny * impact - 140);
+sfx.playBallHit(Math.min(1, impact / 850));
+}});
+}
+// Update Particles
+for (let i = particles.length - 1; i >= 0; i--) {
+const p = particles[i];
+p.x += p.vx * dt;
+p.y += p.vy * dt;
+p.life -= dt;
+if (p.life <= 0) particles.splice(i, 1);
+}
+// Smooth Camera Tracking
+const focusX = player.x * 0.62 + ball.x * 0.38;
+camX += (focusX - camX) * Math.min(1, dt * 7);
+}
+function renderGame() {
+const cw = canvas.width;
+const ch = canvas.height;
+ctx.clearRect(0, 0, cw, ch);
+// Scale world height smoothly to screen height
+const scale = ch / WORLD.h;
+const viewW = cw / scale;
+const minCam = viewW * 0.5;
+const maxCam = Math.max(minCam, WORLD.w - viewW * 0.5);
+const clampedCamX = Math.max(minCam, Math.min(maxCam, camX));
+ctx.save();
+ctx.scale(scale, scale);
+ctx.translate(-(clampedCamX - viewW * 0.5), 0);
+// Stadium Background & Crowd Lights
+const bgGrad = ctx.createLinearGradient(0, 0, 0, WORLD.h);
+bgGrad.addColorStop(0, '#091326');
+bgGrad.addColorStop(0.75, '#13274a');
+bgGrad.addColorStop(1, '#080e1c');
+ctx.fillStyle = bgGrad;
+ctx.fillRect(0, 0, WORLD.w, WORLD.h);
+// Stadium Back Grid & Midfield Line
+ctx.strokeStyle = 'rgba(0, 210, 255, 0.12)';
+ctx.lineWidth = 2;
+for (let gx = WORLD.goalW; gx <= WORLD.w - WORLD.goalW; gx += 120) {
+ctx.beginPath(); ctx.moveTo(gx, 40); ctx.lineTo(gx, WORLD.floorY); ctx.stroke();
+}
+ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+ctx.lineWidth = 4;
+ctx.beginPath(); ctx.moveTo(WORLD.w / 2, 40); ctx.lineTo(WORLD.w / 2, WORLD.floorY); ctx.stroke();
+ctx.beginPath(); ctx.arc(WORLD.w / 2, WORLD.floorY - 140, 110, 0, Math.PI * 2); ctx.stroke();
+// Arena Floor Turf
+ctx.fillStyle = '#0f1d36';
+ctx.fillRect(0, WORLD.floorY, WORLD.w, WORLD.h - WORLD.floorY);
+ctx.fillStyle = '#00d2ff';
+ctx.fillRect(WORLD.goalW, WORLD.floorY, (WORLD.w - WORLD.goalW * 2) / 2, 5);
+ctx.fillStyle = '#ff6a00';
+ctx.fillRect(WORLD.w / 2, WORLD.floorY, (WORLD.w - WORLD.goalW * 2) / 2, 5);
+// Left Goal (Blue Defends)
+const goalTopY = WORLD.floorY - WORLD.goalH;
+ctx.fillStyle = 'rgba(0, 162, 255, 0.18)';
+ctx.fillRect(0, goalTopY, WORLD.goalW, WORLD.goalH);
+ctx.strokeStyle = '#00d2ff';
+ctx.lineWidth = 5;
+ctx.strokeRect(2, goalTopY, WORLD.goalW - 2, WORLD.goalH);
+// Right Goal (Orange Defends)
+ctx.fillStyle = 'rgba(255, 106, 0, 0.18)';
+ctx.fillRect(WORLD.w - WORLD.goalW, goalTopY, WORLD.goalW, WORLD.goalH);
+ctx.strokeStyle = '#ff6a00';
+ctx.lineWidth = 5;
+ctx.strokeRect(WORLD.w - WORLD.goalW, goalTopY, WORLD.goalW - 2, WORLD.goalH);
+// Boost Pads
+boostPads.forEach(pad => {
+ctx.fillStyle = pad.active ? '#ffbe0b' : 'rgba(255,255,255,0.15)';
+ctx.beginPath();
+ctx.ellipse(pad.x, WORLD.floorY - 3, pad.big ? 22 : 14, 6, 0, 0, Math.PI * 2);
+ctx.fill();
+if (pad.active) {
+ctx.fillStyle = 'rgba(255, 190, 11, 0.3)';
+ctx.beginPath();
+ctx.arc(pad.x, WORLD.floorY - 14, pad.big ? 16 : 10, 0, Math.PI * 2);
+ctx.fill();
+}
+});
+// Particles
+particles.forEach(p => {
+ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+ctx.fillStyle = p.color;
+ctx.beginPath();
+ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+ctx.fill();
+});
+ctx.globalAlpha = 1;
+// Cars
+const pSkin = SKINS.find(s => s.id === profile.equippedSkin) || SKINS [0];
+drawStyledCar(ctx, player.x, player.y, player.w, player.h, player.facing, pSkin, player.boosting, player.wheelSpin);
+drawStyledCar(ctx, ai.x, ai.y, ai.w, ai.h, ai.facing, AI_SKIN, ai.boosting, ai.wheelSpin);
+// Rocket League Style Soccer Ball
+ctx.save();
+ctx.translate(ball.x, ball.y);
+ctx.rotate(ball.spin);
+const bGrad = ctx.createRadialGradient(-10, -10, 4, 0, 0, ball.r);
+bGrad.addColorStop(0, '#ffffff');
+bGrad.addColorStop(0.7, '#b8c6db');
+bGrad.addColorStop(1, '#5c6b82');
+ctx.fillStyle = bGrad;
+ctx.beginPath(); ctx.arc(0, 0, ball.r, 0, Math.PI * 2); ctx.fill();
+// Glowing Energy Seams
+ctx.strokeStyle = ball.x < WORLD.w / 2 ? '#00d2ff' : '#ff6a00';
+ctx.lineWidth = 3;
+ctx.beginPath(); ctx.arc(0, 0, ball.r * 0.62, 0, Math.PI * 2); ctx.stroke();
+for (let a = 0; a < 4; a++) {
+const ang = (a * Math.PI) / 2;
+ctx.beginPath();
+ctx.moveTo(Math.cos(ang) * ball.r * 0.62, Math.sin(ang) * ball.r * 0.62);
+ctx.lineTo(Math.cos(ang) * ball.r, Math.sin(ang) * ball.r);
+ctx.stroke();
+}
+ctx.restore();
+ctx.restore();
+// Boost Meter Gauge (Bottom Center HUD)
+const gaugeX = cw / 2;
+const gaugeY = ch - 34;
+ctx.fillStyle = 'rgba(8, 13, 24, 0.85)';
+ctx.beginPath(); ctx.roundRect(gaugeX - 110, gaugeY - 14, 220, 26, 13); ctx.fill();
+ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+ctx.lineWidth = 2;
+ctx.stroke();
+const fillW = (player.boost / 100) * 212;
+const bBarGrad = ctx.createLinearGradient(gaugeX - 106, 0, gaugeX + 106, 0);
+bBarGrad.addColorStop(0, '#ff6a00');
+bBarGrad.addColorStop(1, '#ffd166');
+ctx.fillStyle = bBarGrad;
+ctx.beginPath(); ctx.roundRect(gaugeX - 106, gaugeY - 10, fillW, 18, 9); ctx.fill();
+ctx.fillStyle = '#ffffff';
+ctx.font = '900 12px Segoe UI, sans-serif';
+ctx.textAlign = 'center';
+ctx.fillText(BOOST ${Math.round(player.boost)}%, gaugeX, gaugeY + 3);
+}
+function gameLoop(now) {
+if (!matchRunning) return;
+const dt = Math.min(0.05, (now - lastFrameTime) / 1000);
+lastFrameTime = now;
+updatePhysics(dt);
+renderGame();
+requestAnimationFrame(gameLoop);
+}
+refreshHud();
+})();
+
+
+```
